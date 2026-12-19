@@ -1,4 +1,4 @@
-"""
+﻿"""
 Multi-format document processor using Docling.
 
 This module handles conversion of various document formats to markdown:
@@ -45,6 +45,11 @@ DOCLING_FORMATS = {
 AUDIO_FORMATS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".webm"}
 
 TEXT_FORMATS = {".txt", ".text", ".rst", ".json", ".yaml", ".yml", ".csv"}
+
+# Docling formats that may safely fall back to plain text decoding if conversion fails.
+# Binary container formats (e.g. .docx/.pptx/.xlsx) must not use this fallback because
+# decoding raw bytes produces garbled chunk content.
+TEXT_FALLBACK_DOCLING_FORMATS = {".html", ".htm", ".md", ".markdown"}
 
 
 class DocumentProcessor:
@@ -208,10 +213,16 @@ class DocumentProcessor:
                     return self._process_pdf_fitz(file_path)
                 except Exception as fitz_e:
                     logger.error(f"PyMuPDF fallback failed: {fitz_e}")
+            file_ext = file_path.suffix.lower()
 
-            # Try fallback to text read
-            logger.warning(f"Attempting fallback text read for {file_path}")
-            return self._process_text(file_path)
+            # Only text-like formats should fall back to direct text decoding.
+            if file_ext in TEXT_FALLBACK_DOCLING_FORMATS:
+                logger.warning(f"Attempting fallback text read for {file_path}")
+                return self._process_text(file_path)
+
+            raise ValueError(
+                f"Docling conversion failed for binary format {file_ext}: {e}"
+            ) from e
 
     def _process_pdf_fitz(self, file_path: Path) -> ProcessedDocument:
         """
@@ -400,3 +411,5 @@ def create_document_processor(enable_audio: bool = True) -> DocumentProcessor:
         DocumentProcessor instance.
     """
     return DocumentProcessor(enable_audio=enable_audio)
+
+

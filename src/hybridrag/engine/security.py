@@ -12,6 +12,13 @@ from hybridrag.enhancements.filters import (
     RetrievalSecurityContext,
 )
 
+
+def _env_enabled(name: str) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return False
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
 _request_security_context: ContextVar[RetrievalSecurityContext | None] = ContextVar(
     "hybridrag_request_security_context",
     default=None,
@@ -177,6 +184,8 @@ def api_key_security_context(api_key: str | None) -> RetrievalSecurityContext | 
     tenant_field = os.environ.get("HYBRIDRAG_TENANT_FIELD")
     if not tenant_field:
         return None
+    if _env_enabled("HYBRIDRAG_TENANT_FROM_ORG_HEADER"):
+        return None
     if not api_key:
         raise ValueError("tenant-scoped retrieval requires an authenticated API key")
 
@@ -199,6 +208,49 @@ def api_key_security_context(api_key: str | None) -> RetrievalSecurityContext | 
                     field=tenant_field,
                     operator="eq",
                     value=tenant_id,
+                )
+            ]
+        )
+    )
+
+
+def organization_header_security_context(
+    organization_id: str | None,
+) -> RetrievalSecurityContext | None:
+    """Resolve an organization header into a mandatory tenant predicate.
+
+    This mode is intended for trusted backend-to-backend calls where the caller
+    already authenticated the user and supplies a validated organization ID.
+
+    Args:
+        organization_id: Tenant/organization identifier provided by caller.
+
+    Returns:
+        Mandatory tenant constraints, or ``None`` when header mode is disabled.
+
+    Raises:
+        ValueError: If mode is enabled but the organization header is missing.
+    """
+    if not _env_enabled("HYBRIDRAG_TENANT_FROM_ORG_HEADER"):
+        return None
+
+    tenant_field = os.environ.get("HYBRIDRAG_TENANT_FIELD")
+    if not tenant_field:
+        return None
+
+    org_id = (organization_id or "").strip()
+    if not org_id:
+        raise ValueError(
+            "tenant-scoped retrieval requires X-Organisation-Id or X-Organization-Id"
+        )
+
+    return RetrievalSecurityContext(
+        mandatory_filter=FilterConfig(
+            predicates=[
+                FilterPredicate(
+                    field=tenant_field,
+                    operator="eq",
+                    value=org_id,
                 )
             ]
         )

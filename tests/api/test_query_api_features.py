@@ -503,6 +503,68 @@ def test_query_api_binds_api_key_to_mandatory_tenant_filter(monkeypatch):
     assert predicate.value == "tenant-a"
 
 
+def test_query_api_binds_org_header_to_mandatory_tenant_filter(monkeypatch):
+    fake_rag = _FakeRAG()
+
+    async def _fake_create_hybridrag(auto_initialize: bool = True):
+        return fake_rag
+
+    monkeypatch.setattr(api_main, "create_hybridrag", _fake_create_hybridrag)
+    monkeypatch.setenv("HYBRIDRAG_API_KEY", "shared-medflows-key")
+    monkeypatch.setenv("HYBRIDRAG_TENANT_FIELD", "metadata.organization_id")
+    monkeypatch.setenv("HYBRIDRAG_TENANT_FROM_ORG_HEADER", "true")
+
+    with TestClient(api_main.create_app()) as client:
+        response = client.post(
+            "/v1/query",
+            headers={
+                "X-API-Key": "shared-medflows-key",
+                "X-Organisation-Id": "org-123",
+            },
+            json={"query": "Tenant-scoped query", "mode": "naive"},
+        )
+
+    assert response.status_code == 200
+    security_context = fake_rag.query_calls[0]["security_context"]
+    predicate = security_context.mandatory_filter.predicates[0]
+    assert predicate.field == "metadata.organization_id"
+    assert predicate.operator == "eq"
+    assert predicate.value == "org-123"
+
+
+def test_ingest_api_requires_org_header_when_org_tenant_mode_enabled(monkeypatch):
+    fake_rag = _FakeRAG()
+
+    async def _fake_create_hybridrag(auto_initialize: bool = True):
+        return fake_rag
+
+    monkeypatch.setattr(api_main, "create_hybridrag", _fake_create_hybridrag)
+    monkeypatch.setenv("HYBRIDRAG_API_KEY", "shared-medflows-key")
+    monkeypatch.setenv("HYBRIDRAG_TENANT_FIELD", "metadata.organization_id")
+    monkeypatch.setenv("HYBRIDRAG_TENANT_FROM_ORG_HEADER", "true")
+
+    with TestClient(api_main.create_app()) as client:
+        forbidden = client.post(
+            "/v1/ingest",
+            headers={"X-API-Key": "shared-medflows-key"},
+            json={"documents": ["doc body"]},
+        )
+        allowed = client.post(
+            "/v1/ingest",
+            headers={
+                "X-API-Key": "shared-medflows-key",
+                "X-Organisation-Id": "org-123",
+            },
+            json={"documents": ["doc body"], "metadata": [{"category": "docs"}]},
+        )
+
+    assert forbidden.status_code == 403
+    assert allowed.status_code == 200
+    assert fake_rag.insert_calls[0]["metadata"] == [
+        {"category": "docs", "organization_id": "org-123"}
+    ]
+
+
 def test_engine_jwt_binds_principal_to_mandatory_tenant_filter(monkeypatch):
     from hybridrag.engine.api import utils_api
     from hybridrag.engine.security import get_request_security_context

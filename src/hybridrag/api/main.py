@@ -1,4 +1,4 @@
-"""
+﻿"""
 FastAPI application for HybridRAG.
 
 Production-ready API with:
@@ -14,13 +14,19 @@ import json
 import logging
 import os
 import secrets
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
+
+try:
+    from openai import RateLimitError as OpenAIRateLimitError
+except Exception:  # pragma: no cover - OpenAI is an optional dependency
+    OpenAIRateLimitError = None
 
 from .. import __version__
 from ..core.mongodb_client import close_shared_client
@@ -32,7 +38,9 @@ from ..engine.exceptions import (
 )
 from ..engine.security import (
     api_key_security_context,
+    organization_header_security_context,
     reset_request_security_context,
+    resolve_retrieval_security_context,
     scope_document_metadata,
     set_request_security_context,
 )
@@ -52,9 +60,233 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("hybridrag.api")
 
+
+def _is_openai_rate_limit_error(exc: Exception) -> bool:
+    """Return True when the exception is an OpenAI rate/billing limit error."""
+    return OpenAIRateLimitError is not None and isinstance(exc, OpenAIRateLimitError)
+
+
+QUERY_UI_HTML = """<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>HybridRAG Query UI</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 860px; margin: 24px auto; padding: 0 12px; }
+      textarea, input, select { width: 100%; padding: 8px; margin: 4px 0 12px; }
+      button { padding: 8px 14px; cursor: pointer; }
+      pre { white-space: pre-wrap; background: #f6f7f9; padding: 12px; border-radius: 6px; }
+      .row { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 12px; }
+      .status { margin: 10px 0; color: #555; }
+      .error { color: #b00020; }
+    </style>
+  </head>
+  <body>
+    <h1>HybridRAG Query UI</h1>
+
+    <label for="apiKey">X-API-Key (optional)</label>
+    <input id="apiKey" placeholder="Needed only if HYBRIDRAG_API_KEY is set" />
+
+    <label for="query">Query</label>
+    <textarea id="query" rows="4" placeholder="Ask a question..."></textarea>
+
+    <div class="row">
+      <div>
+        <label for="mode">Mode</label>
+        <select id="mode">
+          <option value="mix" selected>mix</option>
+          <option value="hybrid">hybrid</option>
+          <option value="vector">vector</option>
+          <option value="keyword">keyword</option>
+          <option value="naive">naive</option>
+          <option value="local">local</option>
+          <option value="global">global</option>
+          <option value="bypass">bypass</option>
+        </select>
+      </div>
+      <div>
+        <label for="topK">Top K</label>
+        <input id="topK" type="number" min="1" value="10" />
+      </div>
+      <div>
+        <label for="rerankTopK">Rerank Top K</label>
+        <input id="rerankTopK" type="number" min="1" value="10" />
+      </div>
+    </div>
+
+    <button id="runBtn" type="button">Run Query</button>
+    <hr />
+    <h3>Upload Document</h3>
+    <label for="docFile">File (.txt, .md, .pdf, .docx, .html)</label>
+    <input id="docFile" type="file" accept=".txt,.md,.pdf,.docx,.html" />
+    <button id="uploadBtn" type="button">Upload & Ingest</button>
+    <div id="status" class="status"></div>
+
+    <h3>Answer</h3>
+    <pre id="answer">(no result yet)</pre>
+
+    <h3>Raw Response</h3>
+    <pre id="raw">{}</pre>
+
+    <script>
+      const runBtn = document.getElementById('runBtn');
+      const uploadBtn = document.getElementById('uploadBtn');
+      const statusEl = document.getElementById('status');
+      const answerEl = document.getElementById('answer');
+      const rawEl = document.getElementById('raw');
+
+      async function runQuery() {
+        const query = document.getElementById('query').value.trim();
+        if (!query) {
+          statusEl.className = 'status error';
+          statusEl.textContent = 'Please enter a query.';
+          return;
+        }
+
+        const mode = document.getElementById('mode').value;
+        const topK = Number(document.getElementById('topK').value || '10');
+        const rerankTopK = Number(document.getElementById('rerankTopK').value || '10');
+        const apiKey = document.getElementById('apiKey').value.trim();
+
+        runBtn.disabled = true;
+        statusEl.className = 'status';
+        statusEl.textContent = 'Running query...';
+        answerEl.textContent = 'Loading...';
+
+        const headers = { 'Content-Type': 'application/json' };
+        if (apiKey) {
+          headers['X-API-Key'] = apiKey;
+        }
+
+        try {
+          const response = await fetch('/v1/query', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              query,
+              mode,
+              top_k: topK,
+              rerank_top_k: rerankTopK,
+              rerank_strategy: 'external',
+              fusion_strategy: 'score',
+              include_context: false,
+              include_references: true,
+            }),
+          });
+
+          const payload = await response.json();
+          rawEl.textContent = JSON.stringify(payload, null, 2);
+
+          if (!response.ok) {
+            const detail = payload?.detail;
+            const message =
+              typeof detail === 'string'
+                ? detail
+                : JSON.stringify(detail ?? payload);
+            throw new Error(message);
+          }
+
+          answerEl.textContent = payload.answer ?? '(no answer returned)';
+          statusEl.textContent = 'Done';
+        } catch (error) {
+          answerEl.textContent = '(request failed)';
+          statusEl.className = 'status error';
+          statusEl.textContent = `Error: ${error.message}`;
+        } finally {
+          runBtn.disabled = false;
+        }
+      }
+
+
+      async function uploadDocument() {
+        const apiKey = document.getElementById('apiKey').value.trim();
+        const fileInput = document.getElementById('docFile');
+        const selectedFile = fileInput.files?.[0];
+
+        if (!selectedFile) {
+          statusEl.className = 'status error';
+          statusEl.textContent = 'Please choose a file to upload.';
+          return;
+        }
+
+        uploadBtn.disabled = true;
+        statusEl.className = 'status';
+        statusEl.textContent = 'Uploading and ingesting document...';
+
+        const headers = {};
+        if (apiKey) {
+          headers['X-API-Key'] = apiKey;
+        }
+
+        const formData = new FormData();
+        formData.append('file', selectedFile);
+
+        try {
+          const response = await fetch('/v1/ingest/file', {
+            method: 'POST',
+            headers,
+            body: formData,
+          });
+
+          const payload = await response.json();
+          rawEl.textContent = JSON.stringify(payload, null, 2);
+
+          if (!response.ok) {
+            const detail = payload?.detail;
+            const message =
+              typeof detail === 'string'
+                ? detail
+                : JSON.stringify(detail ?? payload);
+            throw new Error(message);
+          }
+
+          answerEl.textContent = payload.message ?? 'Document ingested.';
+          statusEl.textContent = 'Ingestion complete.';
+        } catch (error) {
+          statusEl.className = 'status error';
+          statusEl.textContent = `Error: ${error.message}`;
+        } finally {
+          uploadBtn.disabled = false;
+        }
+      }
+      runBtn.addEventListener('click', runQuery);
+      uploadBtn.addEventListener('click', uploadDocument);
+    </script>
+  </body>
+</html>
+"""
+
 # Global RAG instance
 _rag: HybridRAG | None = None
 _rate_limit_state: dict[str, list[float]] = {}
+
+
+def _iter_exception_chain(error: Exception) -> list[Exception]:
+    chain: list[Exception] = []
+    current: Exception | None = error
+    while current is not None and current not in chain:
+        chain.append(current)
+        current = current.__cause__ or current.__context__
+    return chain
+
+
+def _is_mongodb_search_backend_unavailable(error: Exception) -> bool:
+    phrases = (
+        "mongot unix socket missing",
+        "error connecting to localhost:28000",
+        "connection refused",
+    )
+    for item in _iter_exception_chain(error):
+        details = getattr(item, "details", None)
+        if isinstance(details, dict) and details.get("code") == 65332:
+            return True
+        message = str(item).lower()
+        if "65332" in message:
+            return True
+        if any(phrase in message for phrase in phrases):
+            return True
+    return False
 
 
 def _retrieval_http_exception(error: Exception) -> HTTPException:
@@ -66,6 +298,19 @@ def _retrieval_http_exception(error: Exception) -> HTTPException:
                 "message": str(error),
             },
         )
+
+    if _is_mongodb_search_backend_unavailable(error):
+        return HTTPException(
+            status_code=503,
+            detail={
+                "code": "mongodb_search_backend_unavailable",
+                "message": (
+                    "MongoDB Search backend is unavailable (mongot). "
+                    "Wait for Atlas search services to recover, then retry."
+                ),
+            },
+        )
+
     if isinstance(error, RetrievalCapabilityError):
         return HTTPException(
             status_code=422,
@@ -74,6 +319,7 @@ def _retrieval_http_exception(error: Exception) -> HTTPException:
                 "message": str(error),
             },
         )
+
     return HTTPException(
         status_code=502,
         detail={
@@ -105,6 +351,14 @@ def _get_rate_limit_window_seconds() -> int:
 async def guard_request(
     request: Request,
     x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+    x_organisation_id: Annotated[
+        str | None,
+        Header(alias="X-Organisation-Id"),
+    ] = None,
+    x_organization_id: Annotated[
+        str | None,
+        Header(alias="X-Organization-Id"),
+    ] = None,
 ) -> AsyncGenerator[None, None]:
     """Optional auth and rate-limit seam for the public reference API."""
     required_api_key = _get_api_key()
@@ -132,7 +386,11 @@ async def guard_request(
         recent_requests.append(now)
 
     try:
-        security_context = api_key_security_context(x_api_key)
+        org_id = x_organisation_id or x_organization_id
+        security_context = resolve_retrieval_security_context(
+            api_key_security_context(x_api_key),
+            organization_header_security_context(org_id),
+        )
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -225,7 +483,14 @@ def create_app() -> FastAPI:
         allow_origins=allowed_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Request-ID", "X-API-Key"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-Request-ID",
+            "X-API-Key",
+            "X-Organisation-Id",
+            "X-Organization-Id",
+        ],
     )
 
     # Register routes
@@ -236,6 +501,12 @@ def create_app() -> FastAPI:
 
 def register_routes(app: FastAPI) -> None:
     """Register all API routes."""
+
+
+    @app.get("/", include_in_schema=False, response_class=HTMLResponse)
+    async def query_ui() -> HTMLResponse:
+        """Serve a lightweight localhost query UI."""
+        return HTMLResponse(content=QUERY_UI_HTML)
 
     @app.get(
         "/health",
@@ -329,12 +600,95 @@ def register_routes(app: FastAPI) -> None:
                 detail="Internal server error during ingestion",
             ) from None
 
+    
+    @app.post(
+        "/v1/ingest/file",
+        response_model=IngestResponse,
+        dependencies=[Depends(guard_request)],
+        responses={
+            400: {"model": ErrorResponse},
+            500: {"model": ErrorResponse},
+            503: {"model": ErrorResponse},
+        },
+        tags=["documents"],
+    )
+    async def ingest_document_file(file: UploadFile = File(...)) -> IngestResponse:
+        """Upload and ingest a single document file via multipart/form-data."""
+        rag = get_rag()
+
+        filename = file.filename or "uploaded_document"
+        suffix = os.path.splitext(filename)[1].lower()
+        allowed_suffixes = {".txt", ".md", ".pdf", ".docx", ".html"}
+
+        if suffix and suffix not in allowed_suffixes:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Unsupported file type. Supported extensions: "
+                    ".txt, .md, .pdf, .docx, .html"
+                ),
+            )
+
+        temp_path: str | None = None
+        try:
+            payload = await file.read()
+            if not payload:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Uploaded file is empty",
+                )
+
+            with tempfile.NamedTemporaryFile(
+                delete=False,
+                suffix=suffix or ".txt",
+            ) as tmp:
+                tmp.write(payload)
+                temp_path = tmp.name
+
+            result = await rag.ingest_file(temp_path)
+            if not result.success:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "ingestion_failed",
+                        "message": "File ingestion failed",
+                        "errors": result.errors,
+                    },
+                )
+
+            return IngestResponse(
+                status="success",
+                documents_processed=1,
+                message=(
+                    f"Successfully ingested '{filename}' "
+                    f"({result.chunks_created} chunks)"
+                ),
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error(f"File ingestion error: {e}", exc_info=True)
+            raise HTTPException(
+                status_code=500,
+                detail="Internal server error during file ingestion",
+            ) from None
+        finally:
+            await file.close()
+            if temp_path and os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except OSError:
+                    logger.warning(
+                        "Temporary upload file cleanup failed: %s", temp_path
+                    )
+
     @app.post(
         "/v1/query",
         response_model=QueryResponse,
         dependencies=[Depends(guard_request)],
         responses={
             400: {"model": ErrorResponse},
+            429: {"model": ErrorResponse},
             500: {"model": ErrorResponse},
             503: {"model": ErrorResponse},
         },
@@ -424,6 +778,17 @@ def register_routes(app: FastAPI) -> None:
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from None
         except Exception as e:
+            if _is_mongodb_search_backend_unavailable(e):
+                raise _retrieval_http_exception(e) from None
+            if _is_openai_rate_limit_error(e):
+                logger.warning("OpenAI quota/rate-limit during query: %s", e)
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        "OpenAI request failed due to rate limit or exhausted billing credits. "
+                        "Add credits at platform.openai.com or switch LLM_PROVIDER in .env."
+                    ),
+                ) from None
             # M34: Do not leak internal exception details to API callers
             logger.error(f"Query error: {e}", exc_info=True)
             raise HTTPException(
@@ -444,6 +809,7 @@ def register_routes(app: FastAPI) -> None:
                     }
                 },
             },
+            429: {"model": ErrorResponse},
             500: {"model": ErrorResponse},
             503: {"model": ErrorResponse},
         },
@@ -472,6 +838,17 @@ def register_routes(app: FastAPI) -> None:
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from None
         except Exception as e:
+            if _is_mongodb_search_backend_unavailable(e):
+                raise _retrieval_http_exception(e) from None
+            if _is_openai_rate_limit_error(e):
+                logger.warning("OpenAI quota/rate-limit during stream query: %s", e)
+                raise HTTPException(
+                    status_code=429,
+                    detail=(
+                        "OpenAI request failed due to rate limit or exhausted billing credits. "
+                        "Add credits at platform.openai.com or switch LLM_PROVIDER in .env."
+                    ),
+                ) from None
             logger.error(f"Streaming query error: {e}", exc_info=True)
             raise HTTPException(
                 status_code=500,
@@ -542,6 +919,8 @@ def register_routes(app: FastAPI) -> None:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         except Exception as exc:
+            if _is_mongodb_search_backend_unavailable(exc):
+                raise _retrieval_http_exception(exc) from None
             logger.error(f"Query explain error: {exc}", exc_info=True)
             raise HTTPException(
                 status_code=500,
@@ -643,3 +1022,7 @@ def register_routes(app: FastAPI) -> None:
 
 # Create default app instance
 app = create_app()
+
+
+
+

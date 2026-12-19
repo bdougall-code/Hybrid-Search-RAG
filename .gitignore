@@ -129,3 +129,10 @@ production_readiness_test.log
 production_readiness_report.json
 QUERY_RESULTS_ANALYSIS.md
 simulation_debug.log
+
+# Local AWS task definition exports (may contain secrets)
+medflows-register-taskdef.json
+pgd-register-input-ascii.json
+pgd-register-input.json
+pgd-taskdef-only.json
+pgd-taskdef-current.json

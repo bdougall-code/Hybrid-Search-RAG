@@ -73,7 +73,7 @@ class RetrievalRequestOptions(BaseModel):
         description="Approximate or exact MongoDB vector execution",
     )
     rerank_strategy: Literal["native", "external"] = Field(
-        default="native",
+        default="external",
         description="MongoDB native or configured external reranking",
     )
     native_rerank_model: Literal[

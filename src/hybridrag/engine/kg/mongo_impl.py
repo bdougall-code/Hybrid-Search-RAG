@@ -3703,6 +3703,36 @@ class MongoVectorDBStorage(BaseVectorStorage):
         except OperationFailure as e:
             strategy = "rank" if use_rank_fusion else "score"
             if is_retrieval_capability_error(e):
+                if not use_rank_fusion:
+                    logger.warning(
+                        "[HYBRID_SEARCH] score fusion unavailable; falling back to rank fusion"
+                    )
+                    return await self.hybrid_query(
+                        query=query,
+                        top_k=top_k,
+                        query_embedding=query_embedding,
+                        use_rank_fusion=True,
+                        filter_config=filter_config,
+                        security_context=security_context,
+                        vector_search_mode=vector_search_mode,
+                        native_rerank_model=native_rerank_model,
+                        explain=explain,
+                    )
+                if (
+                    query_vector is not None
+                    and not explain
+                    and native_rerank_model is None
+                    and not effective_filters
+                ):
+                    logger.warning(
+                        "[HYBRID_SEARCH] rank fusion unavailable; falling back to manual RRF"
+                    )
+                    return await self._manual_rrf_search(
+                        query=query,
+                        query_vector=query_vector,
+                        text_index_name=text_index_name,
+                        top_k=top_k,
+                    )
                 logger.error("[HYBRID_SEARCH] %s fusion is unavailable", strategy)
                 raise RetrievalCapabilityError(
                     f"{strategy} fusion is unavailable"
