@@ -21,13 +21,26 @@ class _FakeRAG:
     async def get_status(self) -> dict:
         return {"initialized": True}
 
-    async def insert(self, documents, ids=None, metadata=None) -> None:
+    async def insert(self, documents, ids=None, file_paths=None, metadata=None) -> None:
         self.insert_calls.append(
-            {"documents": documents, "ids": ids, "metadata": metadata}
+            {
+                "documents": documents,
+                "ids": ids,
+                "file_paths": file_paths,
+                "metadata": metadata,
+            }
         )
         if ids and metadata:
             for doc_id, item in zip(ids, metadata, strict=True):
                 self.doc_status_by_id[doc_id] = {"metadata": dict(item)}
+
+    async def ingest_file(self, file_path: str):
+        class _Result:
+            success = True
+            chunks_created = 1
+            errors: list[str] = []
+
+        return _Result()
 
     async def query_with_sources(
         self,
@@ -730,5 +743,85 @@ def test_ingest_api_upsert_updates_when_source_hash_changes(monkeypatch):
     assert payload["failed"] == 0
     assert fake_rag.deleted_doc_ids == ["policy:2"]
     assert fake_rag.insert_calls[0]["ids"] == ["policy:2"]
+
+
+def test_ingest_file_api_upsert_skips_when_source_hash_unchanged(monkeypatch):
+    fake_rag = _FakeRAG()
+    fake_rag.doc_status_by_id["policy:3"] = {"metadata": {"source_hash": "hash-a"}}
+
+    async def _fake_create_hybridrag(auto_initialize: bool = True):
+        return fake_rag
+
+    class _Processor:
+        def process_file(self, file_path: str):
+            class _Processed:
+                content = "file body"
+                metadata = {"origin": "test"}
+
+            return _Processed()
+
+    monkeypatch.setattr(api_main, "create_hybridrag", _fake_create_hybridrag)
+    monkeypatch.setattr(
+        api_main,
+        "create_document_processor",
+        lambda enable_audio=False: _Processor(),
+    )
+
+    with TestClient(api_main.create_app()) as client:
+        response = client.post(
+            "/v1/ingest/file",
+            files={"file": ("policy.txt", b"hello", "text/plain")},
+            data={"doc_id": "policy:3", "source_hash": "hash-a"},
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "success"
+    assert payload["inserted"] == 0
+    assert payload["updated"] == 0
+    assert payload["unchanged"] == 1
+    assert payload["failed"] == 0
+    assert fake_rag.insert_calls == []
+    assert fake_rag.deleted_doc_ids == []
+
+
+def test_ingest_file_api_upsert_updates_when_source_hash_changes(monkeypatch):
+    fake_rag = _FakeRAG()
+    fake_rag.doc_status_by_id["policy:4"] = {"metadata": {"source_hash": "hash-old"}}
+
+    async def _fake_create_hybridrag(auto_initialize: bool = True):
+        return fake_rag
+
+    class _Processor:
+        def process_file(self, file_path: str):
+            class _Processed:
+                content = "updated body"
+                metadata = {"origin": "test"}
+
+            return _Processed()
+
+    monkeypatch.setattr(api_main, "create_hybridrag", _fake_create_hybridrag)
+    monkeypatch.setattr(
+        api_main,
+        "create_document_processor",
+        lambda enable_audio=False: _Processor(),
+    )
+
+    with TestClient(api_main.create_app()) as client:
+        response = client.post(
+            "/v1/ingest/file",
+            files={"file": ("policy.txt", b"hello", "text/plain")},
+            data={"doc_id": "policy:4", "source_hash": "hash-new"},
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "success"
+    assert payload["inserted"] == 0
+    assert payload["updated"] == 1
+    assert payload["unchanged"] == 0
+    assert payload["failed"] == 0
+    assert fake_rag.deleted_doc_ids == ["policy:4"]
+    assert fake_rag.insert_calls[0]["ids"] == ["policy:4"]
 
 

@@ -20,7 +20,17 @@ import time
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Any
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, status
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Request,
+    UploadFile,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
 
@@ -46,6 +56,7 @@ from ..engine.security import (
     set_request_security_context,
 )
 from ..engine.utils import bson_to_jsonable
+from ..ingestion.document_processor import create_document_processor
 from .models import (
     ErrorResponse,
     HealthResponse,
@@ -121,6 +132,10 @@ QUERY_UI_HTML = """<!doctype html>
     <h3>Upload Document</h3>
     <label for="docFile">File (.txt, .md, .pdf, .docx, .html)</label>
     <input id="docFile" type="file" accept=".txt,.md,.pdf,.docx,.html" />
+    <label for="uploadDocId">Document ID (optional, enables update/upsert)</label>
+    <input id="uploadDocId" placeholder="e.g. org-123:policy:abc" />
+    <label for="uploadSourceHash">Source Hash (optional)</label>
+    <input id="uploadSourceHash" placeholder="sha256 hash; auto-generated if blank" />
     <button id="uploadBtn" type="button">Upload & Ingest</button>
     <div id="status" class="status"></div>
 
@@ -202,6 +217,8 @@ QUERY_UI_HTML = """<!doctype html>
 
       async function uploadDocument() {
         const apiKey = document.getElementById('apiKey').value.trim();
+        const uploadDocId = document.getElementById('uploadDocId').value.trim();
+        const uploadSourceHash = document.getElementById('uploadSourceHash').value.trim();
         const fileInput = document.getElementById('docFile');
         const selectedFile = fileInput.files?.[0];
 
@@ -222,6 +239,12 @@ QUERY_UI_HTML = """<!doctype html>
 
         const formData = new FormData();
         formData.append('file', selectedFile);
+        if (uploadDocId) {
+          formData.append('doc_id', uploadDocId);
+        }
+        if (uploadSourceHash) {
+          formData.append('source_hash', uploadSourceHash);
+        }
 
         try {
           const response = await fetch('/v1/ingest/file', {
@@ -703,8 +726,18 @@ def register_routes(app: FastAPI) -> None:
         },
         tags=["documents"],
     )
-    async def ingest_document_file(file: UploadFile = File(...)) -> IngestResponse:
-        """Upload and ingest a single document file via multipart/form-data."""
+    async def ingest_document_file(
+        file: UploadFile = File(...),
+        doc_id: str | None = Form(default=None),
+        source_hash: str | None = Form(default=None),
+    ) -> IngestResponse:
+        """Upload and ingest a single document file via multipart/form-data.
+
+        If ``doc_id`` is supplied, ingestion uses upsert semantics with ``source_hash``:
+        - unchanged hash => skip
+        - changed hash => delete old + re-ingest
+        - missing hash => generated from extracted document content
+        """
         rag = get_rag()
 
         filename = file.filename or "uploaded_document"
@@ -736,6 +769,76 @@ def register_routes(app: FastAPI) -> None:
                 tmp.write(payload)
                 temp_path = tmp.name
 
+            cleaned_doc_id = doc_id.strip() if isinstance(doc_id, str) else ""
+            if cleaned_doc_id:
+                processor = create_document_processor(enable_audio=False)
+                processed = processor.process_file(temp_path)
+                document_text = processed.content
+
+                incoming_hash = (
+                    source_hash.strip()
+                    if isinstance(source_hash, str) and source_hash.strip()
+                    else hashlib.sha256(document_text.encode("utf-8")).hexdigest()
+                )
+
+                metadata_obj: dict[str, Any] = dict(processed.metadata or {})
+                metadata_obj["source_hash"] = incoming_hash
+                metadata_obj["source_filename"] = filename
+
+                scoped_metadata = scope_document_metadata([metadata_obj], 1)
+                existing = await rag.get_document_status(cleaned_doc_id)
+                existing_metadata = existing.get("metadata") if existing else None
+                existing_hash = (
+                    existing_metadata.get("source_hash")
+                    if isinstance(existing_metadata, dict)
+                    else None
+                )
+
+                if isinstance(existing_hash, str) and existing_hash == incoming_hash:
+                    return IngestResponse(
+                        status="success",
+                        documents_processed=1,
+                        inserted=0,
+                        updated=0,
+                        unchanged=1,
+                        failed=0,
+                        message=(
+                            f"Document '{cleaned_doc_id}' unchanged "
+                            f"(matching source_hash)"
+                        ),
+                    )
+
+                if existing is not None:
+                    await rag.delete_document(cleaned_doc_id)
+                    updated = 1
+                    inserted = 0
+                    unchanged = 0
+                    action_text = "updated"
+                else:
+                    updated = 0
+                    inserted = 1
+                    unchanged = 0
+                    action_text = "ingested"
+
+                await rag.insert(
+                    documents=[document_text],
+                    ids=[cleaned_doc_id],
+                    metadata=scoped_metadata,
+                )
+
+                return IngestResponse(
+                    status="success",
+                    documents_processed=1,
+                    inserted=inserted,
+                    updated=updated,
+                    unchanged=unchanged,
+                    failed=0,
+                    message=(
+                        f"Successfully {action_text} '{cleaned_doc_id}' "
+                        f"from '{filename}'"
+                    ),
+                )
+
             result = await rag.ingest_file(temp_path)
             if not result.success:
                 raise HTTPException(
@@ -750,6 +853,7 @@ def register_routes(app: FastAPI) -> None:
             return IngestResponse(
                 status="success",
                 documents_processed=1,
+                inserted=1,
                 message=(
                     f"Successfully ingested '{filename}' "
                     f"({result.chunks_created} chunks)"
