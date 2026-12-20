@@ -51,6 +51,10 @@ class IngestResponse(BaseModel):
     status: Literal["success", "partial", "failed"]
     documents_processed: int
     message: str | None = None
+    inserted: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    failed: int = 0
 
 
 class RetrievalRequestOptions(BaseModel):
@@ -174,3 +178,4 @@ class ErrorResponse(BaseModel):
     """Error response."""
 
     detail: str | dict[str, str]
+

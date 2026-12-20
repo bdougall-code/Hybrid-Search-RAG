@@ -1,4 +1,4 @@
-﻿"""
+"""
 FastAPI application for HybridRAG.
 
 Production-ready API with:
@@ -10,6 +10,7 @@ Production-ready API with:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -562,11 +563,10 @@ def register_routes(app: FastAPI) -> None:
         """
         Ingest documents into the RAG system.
 
-        Documents are:
-        1. Chunked using token-based chunking
-        2. Embedded using Voyage AI
-        3. Entity/relationship extracted using LLM
-        4. Stored in MongoDB (vector + graph)
+        Upsert behavior when `ids` are provided:
+        1. If ID does not exist -> insert
+        2. If ID exists and `source_hash` is unchanged -> skip (idempotent)
+        3. If ID exists and `source_hash` changed -> delete + re-ingest
         """
         rag = get_rag()
 
@@ -577,30 +577,121 @@ def register_routes(app: FastAPI) -> None:
                 detail="IDs list must match documents list length",
             )
 
-        try:
-            await rag.insert(
-                documents=request.documents,
-                ids=request.ids,
-                metadata=scope_document_metadata(
-                    request.metadata,
-                    len(request.documents),
-                ),
-            )
+        scoped_metadata = scope_document_metadata(
+            request.metadata,
+            len(request.documents),
+        )
 
-            return IngestResponse(
-                status="success",
-                documents_processed=len(request.documents),
-                message=f"Successfully ingested {len(request.documents)} documents",
-            )
-        except Exception as e:
-            # M34: Do not leak internal exception details to API callers
-            logger.error(f"Ingestion error: {e}", exc_info=True)
-            raise HTTPException(
-                status_code=500,
-                detail="Internal server error during ingestion",
-            ) from None
+        if not request.ids:
+            try:
+                await rag.insert(
+                    documents=request.documents,
+                    metadata=scoped_metadata,
+                )
 
-    
+                return IngestResponse(
+                    status="success",
+                    documents_processed=len(request.documents),
+                    inserted=len(request.documents),
+                    message=f"Successfully ingested {len(request.documents)} documents",
+                )
+            except Exception as e:
+                logger.error(f"Ingestion error: {e}", exc_info=True)
+                raise HTTPException(
+                    status_code=500,
+                    detail="Internal server error during ingestion",
+                ) from None
+
+        inserted = 0
+        updated = 0
+        unchanged = 0
+        failed = 0
+        failure_messages: list[str] = []
+
+        for doc, doc_id, document_metadata in zip(
+            request.documents,
+            request.ids,
+            scoped_metadata,
+            strict=True,
+        ):
+            metadata_obj = dict(document_metadata)
+            incoming_hash = metadata_obj.get("source_hash")
+            if not isinstance(incoming_hash, str) or not incoming_hash.strip():
+                incoming_hash = hashlib.sha256(doc.encode("utf-8")).hexdigest()
+                metadata_obj["source_hash"] = incoming_hash
+            else:
+                incoming_hash = incoming_hash.strip()
+                metadata_obj["source_hash"] = incoming_hash
+
+            try:
+                existing = await rag.get_document_status(doc_id)
+
+                if existing is None:
+                    await rag.insert(
+                        documents=[doc],
+                        ids=[doc_id],
+                        metadata=[metadata_obj],
+                    )
+                    inserted += 1
+                    continue
+
+                existing_metadata = existing.get("metadata")
+                existing_hash = (
+                    existing_metadata.get("source_hash")
+                    if isinstance(existing_metadata, dict)
+                    else None
+                )
+
+                if isinstance(existing_hash, str) and existing_hash == incoming_hash:
+                    unchanged += 1
+                    continue
+
+                await rag.delete_document(doc_id)
+                await rag.insert(
+                    documents=[doc],
+                    ids=[doc_id],
+                    metadata=[metadata_obj],
+                )
+                updated += 1
+
+            except PermissionError:
+                failed += 1
+                failure_messages.append(
+                    f"{doc_id}: document is not accessible for this tenant"
+                )
+            except Exception as e:
+                logger.error(
+                    "Per-document ingestion upsert failed for doc_id=%s: %s",
+                    doc_id,
+                    e,
+                    exc_info=True,
+                )
+                failed += 1
+                failure_messages.append(f"{doc_id}: ingestion failed")
+
+        status_value = "success"
+        if failed > 0 and (inserted > 0 or updated > 0 or unchanged > 0):
+            status_value = "partial"
+        elif failed > 0:
+            status_value = "failed"
+
+        message = (
+            f"Ingestion complete: inserted={inserted}, updated={updated}, "
+            f"unchanged={unchanged}, failed={failed}"
+        )
+        if failure_messages:
+            message = f"{message}. Errors: {'; '.join(failure_messages[:5])}"
+
+        return IngestResponse(
+            status=status_value,
+            documents_processed=len(request.documents),
+            inserted=inserted,
+            updated=updated,
+            unchanged=unchanged,
+            failed=failed,
+            message=message,
+        )
+
     @app.post(
         "/v1/ingest/file",
         response_model=IngestResponse,
@@ -1022,6 +1113,8 @@ def register_routes(app: FastAPI) -> None:
 
 # Create default app instance
 app = create_app()
+
+
 
 
 

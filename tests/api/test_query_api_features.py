@@ -15,6 +15,8 @@ class _FakeRAG:
         self.query_calls: list[dict] = []
         self.insert_calls: list[dict] = []
         self.source_calls: list[dict] = []
+        self.deleted_doc_ids: list[str] = []
+        self.doc_status_by_id: dict[str, dict] = {}
 
     async def get_status(self) -> dict:
         return {"initialized": True}
@@ -23,6 +25,9 @@ class _FakeRAG:
         self.insert_calls.append(
             {"documents": documents, "ids": ids, "metadata": metadata}
         )
+        if ids and metadata:
+            for doc_id, item in zip(ids, metadata, strict=True):
+                self.doc_status_by_id[doc_id] = {"metadata": dict(item)}
 
     async def query_with_sources(
         self,
@@ -136,7 +141,11 @@ class _FakeRAG:
         return [{"name": "vector_knn_index", "status": "ready"}]
 
     async def delete_document(self, doc_id: str) -> None:
-        return None
+        self.deleted_doc_ids.append(doc_id)
+        self.doc_status_by_id.pop(doc_id, None)
+
+    async def get_document_status(self, doc_id: str) -> dict | None:
+        return self.doc_status_by_id.get(doc_id)
 
 
 def test_ingest_api_forwards_per_document_metadata(monkeypatch):
@@ -660,3 +669,66 @@ def test_query_api_optional_rate_limit(monkeypatch):
     api_main._rate_limit_state.clear()
     monkeypatch.delenv("HYBRIDRAG_RATE_LIMIT_PER_WINDOW", raising=False)
     monkeypatch.delenv("HYBRIDRAG_RATE_LIMIT_WINDOW_SECONDS", raising=False)
+
+
+
+def test_ingest_api_upsert_skips_when_source_hash_unchanged(monkeypatch):
+    fake_rag = _FakeRAG()
+    fake_rag.doc_status_by_id["policy:1"] = {"metadata": {"source_hash": "hash-a"}}
+
+    async def _fake_create_hybridrag(auto_initialize: bool = True):
+        return fake_rag
+
+    monkeypatch.setattr(api_main, "create_hybridrag", _fake_create_hybridrag)
+
+    with TestClient(api_main.create_app()) as client:
+        response = client.post(
+            "/v1/ingest",
+            json={
+                "documents": ["doc body"],
+                "ids": ["policy:1"],
+                "metadata": [{"source_hash": "hash-a"}],
+            },
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "success"
+    assert payload["inserted"] == 0
+    assert payload["updated"] == 0
+    assert payload["unchanged"] == 1
+    assert payload["failed"] == 0
+    assert fake_rag.insert_calls == []
+    assert fake_rag.deleted_doc_ids == []
+
+
+def test_ingest_api_upsert_updates_when_source_hash_changes(monkeypatch):
+    fake_rag = _FakeRAG()
+    fake_rag.doc_status_by_id["policy:2"] = {"metadata": {"source_hash": "hash-old"}}
+
+    async def _fake_create_hybridrag(auto_initialize: bool = True):
+        return fake_rag
+
+    monkeypatch.setattr(api_main, "create_hybridrag", _fake_create_hybridrag)
+
+    with TestClient(api_main.create_app()) as client:
+        response = client.post(
+            "/v1/ingest",
+            json={
+                "documents": ["updated doc body"],
+                "ids": ["policy:2"],
+                "metadata": [{"source_hash": "hash-new"}],
+            },
+        )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "success"
+    assert payload["inserted"] == 0
+    assert payload["updated"] == 1
+    assert payload["unchanged"] == 0
+    assert payload["failed"] == 0
+    assert fake_rag.deleted_doc_ids == ["policy:2"]
+    assert fake_rag.insert_calls[0]["ids"] == ["policy:2"]
+
+

@@ -2146,6 +2146,24 @@ Provide a helpful, comprehensive answer."""
         """
         await self._ensure_memory().clear_session(session_id)
 
+    async def get_document_status(self, doc_id: str) -> dict[str, Any] | None:
+        """Fetch one document status record with tenant ownership enforcement."""
+        rag = self._ensure_initialized()
+        from hybridrag.engine.security import require_document_ownership
+
+        document = await rag.doc_status.get_by_id(doc_id)
+        if document is None:
+            return None
+        require_document_ownership(document, self.retrieval_security_context)
+        if isinstance(document, dict):
+            return dict(document)
+        model_dump = getattr(document, "model_dump", None)
+        if callable(model_dump):
+            dumped = model_dump()
+            if isinstance(dumped, dict):
+                return dumped
+        return {"metadata": getattr(document, "metadata", None)}
+
     async def delete_document(self, doc_id: str) -> None:
         """
         Delete a document from the RAG system.
