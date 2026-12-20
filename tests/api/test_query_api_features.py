@@ -825,3 +825,19 @@ def test_ingest_file_api_upsert_updates_when_source_hash_changes(monkeypatch):
     assert fake_rag.insert_calls[0]["ids"] == ["policy:4"]
 
 
+def test_delete_document_api_accepts_non_objectid_doc_ids(monkeypatch):
+    fake_rag = _FakeRAG()
+
+    async def _fake_create_hybridrag(auto_initialize: bool = True):
+        return fake_rag
+
+    monkeypatch.setattr(api_main, "create_hybridrag", _fake_create_hybridrag)
+
+    with TestClient(api_main.create_app()) as client:
+        response = client.delete("/v1/documents/policy:123")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "deleted", "doc_id": "policy:123"}
+    assert fake_rag.deleted_doc_ids == ["policy:123"]
+
+

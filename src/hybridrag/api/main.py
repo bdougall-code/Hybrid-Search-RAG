@@ -1182,13 +1182,8 @@ def register_routes(app: FastAPI) -> None:
     )
     async def delete_document(doc_id: str) -> dict:
         """Delete a document from the RAG system."""
-        # M33: Validate doc_id as ObjectId format
-        from bson import ObjectId
-        from bson.errors import InvalidId
-
-        try:
-            ObjectId(doc_id)
-        except (InvalidId, Exception):
+        cleaned_doc_id = doc_id.strip() if isinstance(doc_id, str) else ""
+        if not cleaned_doc_id:
             raise HTTPException(
                 status_code=400, detail="Invalid document ID format"
             ) from None
@@ -1196,13 +1191,16 @@ def register_routes(app: FastAPI) -> None:
         rag = get_rag()
 
         try:
-            await rag.delete_document(doc_id)
-            return {"status": "deleted", "doc_id": doc_id}
+            await rag.delete_document(cleaned_doc_id)
+            return {"status": "deleted", "doc_id": cleaned_doc_id}
         except PermissionError:
             raise HTTPException(status_code=404, detail="Document not found") from None
         except Exception as e:
             # M34: Do not leak internal exception details to API callers
-            logger.error(f"Delete error for doc_id={doc_id}: {e}", exc_info=True)
+            logger.error(
+                f"Delete error for doc_id={cleaned_doc_id}: {e}",
+                exc_info=True,
+            )
             raise HTTPException(
                 status_code=500,
                 detail="Internal server error during document deletion",
