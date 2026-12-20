@@ -3298,16 +3298,32 @@ class BaseRAGEngine:
                 # Get relation data from graph storage using relation pairs from full_relations
                 if doc_relations_data and "relation_pairs" in doc_relations_data:
                     relation_pairs = doc_relations_data["relation_pairs"]
+                    normalized_relation_pairs: list[tuple[str, str]] = []
+
+                    for pair in relation_pairs:
+                        if (
+                            isinstance(pair, (list, tuple))
+                            and len(pair) >= 2
+                            and pair[0]
+                            and pair[1]
+                        ):
+                            normalized_relation_pairs.append((pair[0], pair[1]))
+                        elif isinstance(pair, dict):
+                            src = pair.get("src") or pair.get("source")
+                            tgt = pair.get("tgt") or pair.get("target")
+                            if src and tgt:
+                                normalized_relation_pairs.append((src, tgt))
+
                     edge_pairs_dicts = [
-                        {"src": pair[0], "tgt": pair[1]} for pair in relation_pairs
+                        {"src": src, "tgt": tgt}
+                        for src, tgt in normalized_relation_pairs
                     ]
                     # get_edges_batch returns dict[tuple[str, str], dict], need to convert to list[dict]
                     edges_dict = await self.chunk_entity_relation_graph.get_edges_batch(
                         edge_pairs_dicts
                     )
 
-                    for pair in relation_pairs:
-                        src, tgt = pair[0], pair[1]
+                    for src, tgt in normalized_relation_pairs:
                         edge_key = (src, tgt)
                         edge_data = edges_dict.get(edge_key)
                         if edge_data:
@@ -3325,7 +3341,7 @@ class BaseRAGEngine:
             try:
                 # Process entities
                 for node_data in affected_nodes:
-                    node_label = node_data.get("entity_id")
+                    node_label = node_data.get("entity_id") or node_data.get("id")
                     if not node_label:
                         continue
 
@@ -3374,8 +3390,8 @@ class BaseRAGEngine:
                 # Process relationships
                 for edge_data in affected_edges:
                     # source target is not in normalize order in graph db property
-                    src = edge_data.get("source")
-                    tgt = edge_data.get("target")
+                    src = edge_data.get("source") or edge_data.get("source_node_id")
+                    tgt = edge_data.get("target") or edge_data.get("target_node_id")
 
                     if not src or not tgt or "source_id" not in edge_data:
                         continue
