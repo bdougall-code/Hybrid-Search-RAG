@@ -18,6 +18,7 @@ import logging
 import os
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..config.settings import Settings, get_settings
@@ -229,6 +230,174 @@ def _extract_retrieval_diagnostics(query_data: dict[str, Any]) -> dict[str, Any]
         diagnostics["fallback_used"] = False
 
     return diagnostics
+
+
+def _first_non_empty(mapping: Mapping[str, Any], *keys: str) -> Any:
+    """Return the first non-empty value for the provided keys."""
+    for key in keys:
+        value = mapping.get(key)
+        if value is None:
+            continue
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped:
+                return stripped
+            continue
+        return value
+    return None
+
+
+def _normalize_optional_date(value: Any) -> str | None:
+    """Normalize date-like values to ISO strings when possible."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    return str(value)
+
+
+def _extract_policy_results(query_data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract policy-centric search results from retrieved chunks."""
+    chunks = query_data.get("data", {}).get("chunks", [])
+    if not isinstance(chunks, list):
+        return []
+
+    grouped_results: dict[str, dict[str, Any]] = {}
+    citation_dedup: dict[str, set[tuple[str, str]]] = {}
+
+    for chunk in chunks:
+        if not isinstance(chunk, Mapping):
+            continue
+
+        chunk_metadata = chunk.get("metadata", {})
+        if not isinstance(chunk_metadata, Mapping):
+            chunk_metadata = {}
+
+        full_doc_id = _first_non_empty(chunk, "full_doc_id", "doc_id", "document_id")
+        reference_id = _first_non_empty(chunk, "reference_id", "chunk_id", "id")
+        policy_id = (
+            _first_non_empty(
+                chunk_metadata,
+                "policyId",
+                "policy_id",
+                "document_id",
+                "doc_id",
+                "id",
+            )
+            or full_doc_id
+            or _first_non_empty(chunk, "file_path")
+            or reference_id
+        )
+
+        if policy_id is None:
+            continue
+
+        policy_key = str(policy_id)
+        policy_name = _first_non_empty(
+            chunk_metadata,
+            "policyName",
+            "policy_name",
+            "name",
+            "title",
+        )
+        if policy_name is None:
+            policy_name = _first_non_empty(chunk, "file_path")
+
+        if policy_key not in grouped_results:
+            grouped_results[policy_key] = {
+                "_id": str(
+                    _first_non_empty(chunk_metadata, "_id", "id")
+                    or full_doc_id
+                    or policy_key
+                ),
+                "policyId": policy_key,
+                "name": policy_name,
+                "policyName": policy_name,
+                "description": _first_non_empty(
+                    chunk_metadata,
+                    "description",
+                    "summary",
+                ),
+                "category": _first_non_empty(chunk_metadata, "category"),
+                "status": _first_non_empty(chunk_metadata, "status"),
+                "lastReviewedDate": _normalize_optional_date(
+                    _first_non_empty(
+                        chunk_metadata,
+                        "lastReviewedDate",
+                        "last_reviewed_date",
+                        "last_reviewed",
+                    )
+                ),
+                "nextReviewDate": _normalize_optional_date(
+                    _first_non_empty(
+                        chunk_metadata,
+                        "nextReviewDate",
+                        "next_review_date",
+                    )
+                ),
+                "mimeType": _first_non_empty(
+                    chunk_metadata,
+                    "mimeType",
+                    "mime_type",
+                    "content_type",
+                ),
+                "score": None,
+                "citations": [],
+                "metadata": dict(chunk_metadata),
+            }
+            citation_dedup[policy_key] = set()
+
+        result_entry = grouped_results[policy_key]
+
+        raw_score = _first_non_empty(
+            chunk,
+            "score",
+            "rerank_score",
+            "final_score",
+            "similarity",
+        )
+        if isinstance(raw_score, (int, float)):
+            if result_entry["score"] is None or float(raw_score) > float(
+                result_entry["score"]
+            ):
+                result_entry["score"] = float(raw_score)
+
+        citation_chunk_id = _first_non_empty(chunk, "chunk_id", "reference_id", "id")
+        excerpt = _first_non_empty(chunk, "content", "excerpt", "text")
+        citation_key = (str(citation_chunk_id or ""), str(excerpt or ""))
+        if citation_key not in citation_dedup[policy_key] and (
+            citation_chunk_id is not None or excerpt is not None
+        ):
+            citation_dedup[policy_key].add(citation_key)
+            result_entry["citations"].append(
+                {
+                    "chunkId": str(citation_chunk_id) if citation_chunk_id else "",
+                    "excerpt": str(excerpt) if excerpt else "",
+                }
+            )
+
+    return list(grouped_results.values())
+
+
+def _extract_answer_source_labels(policy_results: list[dict[str, Any]]) -> list[str]:
+    """Build stable answer source labels from extracted policy results."""
+    labels: list[str] = []
+    seen: set[str] = set()
+    for result in policy_results:
+        candidate = result.get("policyName") or result.get("name")
+        if not isinstance(candidate, str):
+            continue
+        label = candidate.strip()
+        if not label or label in seen:
+            continue
+        seen.add(label)
+        labels.append(label)
+    return labels
 
 
 def _create_embedding_func(
@@ -1830,6 +1999,13 @@ class HybridRAG:
         logger.info(f"[QUERY_WITH_SOURCES] Context retrieved: {context_len} chars")
         references = _extract_references_from_query_data(structured)
         metadata = structured.get("metadata", {})
+        policy_results = _extract_policy_results(structured)
+        answer_source_labels = _extract_answer_source_labels(policy_results)
+        log_id = (
+            metadata.get("logId")
+            or metadata.get("log_id")
+            or metadata.get("request_id")
+        )
 
         # Step 2: Generate response using LLM directly (no second retrieval)
         logger.info("[QUERY_WITH_SOURCES] Step 2: Generating response from context...")
@@ -1874,6 +2050,10 @@ Please provide a comprehensive answer based only on the information provided in 
 
         return {
             "answer": response,
+            "searchMode": "medflows_search_service",
+            "logId": log_id,
+            "answerSourceLabels": answer_source_labels,
+            "results": policy_results,
             "context": context,
             "query": query,
             "mode": resolved_mode,

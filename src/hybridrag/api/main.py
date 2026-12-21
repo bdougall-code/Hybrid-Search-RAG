@@ -925,6 +925,10 @@ def register_routes(app: FastAPI) -> None:
                 )
                 return QueryResponse(
                     answer=result["answer"],
+                    searchMode=result.get("searchMode"),
+                    logId=result.get("logId"),
+                    answerSourceLabels=result.get("answerSourceLabels", []),
+                    results=result.get("results", []),
                     context=result["context"] if request.include_context else None,
                     references=(
                         result.get("references", [])
@@ -1057,7 +1061,11 @@ def register_routes(app: FastAPI) -> None:
                     "top_k": request.top_k,
                     "rerank_top_k": request.rerank_top_k,
                     **result.get("metadata", {}),
-                }
+                },
+                "searchMode": result.get("searchMode"),
+                "logId": result.get("logId"),
+                "answerSourceLabels": result.get("answerSourceLabels", []),
+                "results": result.get("results", []),
             }
             if request.include_context:
                 envelope["context"] = result.get("context")

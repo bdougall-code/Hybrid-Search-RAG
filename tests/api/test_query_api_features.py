@@ -68,6 +68,34 @@ class _FakeRAG:
         )
         return {
             "answer": "MongoDB Atlas Vector Search enables semantic retrieval.",
+            "searchMode": "medflows_search_service",
+            "logId": "log-123",
+            "answerSourceLabels": ["Infection Prevention Policy"],
+            "results": [
+                {
+                    "_id": "policy-1",
+                    "policyId": "policy-1",
+                    "name": "Infection Prevention Policy",
+                    "policyName": "Infection Prevention Policy",
+                    "description": "Policy summary",
+                    "category": "clinical",
+                    "status": "active",
+                    "lastReviewedDate": "2026-09-10T00:00:00Z",
+                    "nextReviewDate": "2027-09-10T00:00:00Z",
+                    "mimeType": "application/pdf",
+                    "score": 0.923,
+                    "citations": [
+                        {
+                            "chunkId": "chunk-1",
+                            "excerpt": "Policy section excerpt...",
+                        }
+                    ],
+                    "metadata": {
+                        "policy_id": "policy-1",
+                        "policy_name": "Infection Prevention Policy",
+                    },
+                }
+            ],
             "context": "Atlas Vector Search stores and retrieves embedded chunks.",
             "mode": mode,
             "references": [
@@ -141,6 +169,9 @@ class _FakeRAG:
 
         return {
             "mode": mode,
+            "searchMode": "medflows_search_service",
+            "answerSourceLabels": ["Infection Prevention Policy"],
+            "results": [{"policyId": "policy-1"}],
             "context": "Streaming context",
             "references": [{"reference_id": "ref-stream", "file_path": "docs/live.md"}],
             "metadata": {"query_mode": mode, "transport": "ndjson"},
@@ -249,6 +280,10 @@ def test_query_api_includes_references_when_requested(monkeypatch):
     assert payload["references"] == [
         {"reference_id": "ref-1", "file_path": "docs/atlas-vector-search.md"}
     ]
+    assert payload["searchMode"] == "medflows_search_service"
+    assert payload["logId"] == "log-123"
+    assert payload["answerSourceLabels"] == ["Infection Prevention Policy"]
+    assert payload["results"][0]["policyId"] == "policy-1"
     assert payload["metadata"]["mode"] == "mix"
 
 
@@ -297,6 +332,8 @@ def test_query_stream_endpoint_returns_ndjson(monkeypatch):
     assert len(lines) == 3
     assert '"metadata"' in lines[0]
     assert '"references"' in lines[0]
+    assert '"searchMode"' in lines[0]
+    assert '"results"' in lines[0]
     assert '"answer": "MongoDB "' in lines[1]
     assert '"answer": "streamed answer"' in lines[2]
     assert fake_rag.stream_calls[0]["include_references"]

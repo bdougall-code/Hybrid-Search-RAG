@@ -153,6 +153,10 @@ class QueryResponse(BaseModel):
     answer: str
     context: str | None = None
     references: list[dict[str, Any]] = Field(default_factory=list)
+    searchMode: str | None = None
+    logId: str | None = None
+    answerSourceLabels: list[str] = Field(default_factory=list)
+    results: list[dict[str, Any]] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
