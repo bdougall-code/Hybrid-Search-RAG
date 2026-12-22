@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 from fastapi import Depends, FastAPI
@@ -360,7 +361,9 @@ def test_query_api_writes_audit_entry_with_identity_headers(monkeypatch):
             headers={
                 "X-Organization-Id": "org-123",
                 "X-Organization-Name": "Acme Health",
+                "X-User-Id": "user-123",
                 "X-User-Name": "alice",
+                "X-User-Email": "alice@example.com",
             },
             json={
                 "query": "What is vector search?",
@@ -378,7 +381,9 @@ def test_query_api_writes_audit_entry_with_identity_headers(monkeypatch):
             "is_stream": False,
             "organization_id": "org-123",
             "organization_name": "Acme Health",
+            "user_id": "user-123",
             "user_name": "alice",
+            "user_email": "alice@example.com",
         }
     ]
 
@@ -402,7 +407,9 @@ def test_stream_query_api_writes_audit_entry_with_identity_headers(monkeypatch):
             headers={
                 "X-Organization-Id": "org-456",
                 "X-Organization-Name": "Beacon Clinic",
+                "X-User-Id": "user-456",
                 "X-User-Name": "bob",
+                "X-User-Email": "bob@example.com",
             },
             json={
                 "query": "What does the stack support?",
@@ -420,9 +427,61 @@ def test_stream_query_api_writes_audit_entry_with_identity_headers(monkeypatch):
             "is_stream": True,
             "organization_id": "org-456",
             "organization_name": "Beacon Clinic",
+            "user_id": "user-456",
             "user_name": "bob",
+            "user_email": "bob@example.com",
         }
     ]
+
+
+def test_query_audit_payload_includes_alias_identity_and_request_fields(monkeypatch):
+    inserted_docs: list[dict] = []
+
+    class _FakeCollection:
+        async def insert_one(self, payload: dict) -> None:
+            inserted_docs.append(payload)
+
+    class _FakeDatabase:
+        def __getitem__(self, _name: str):
+            return _FakeCollection()
+
+    class _FakeSettings:
+        enable_query_audit_log = True
+        mongodb_workspace = ""
+        query_audit_collection = "query_audit_log"
+
+    monkeypatch.setattr(api_main, "get_settings", lambda: _FakeSettings())
+    monkeypatch.setattr(api_main, "get_shared_client", lambda _settings: object())
+    monkeypatch.setattr(
+        api_main,
+        "get_database_from_settings",
+        lambda _client, _settings: _FakeDatabase(),
+    )
+
+    asyncio.run(
+        api_main._write_query_audit_entry(
+            question="What is vector search?",
+            answer="Vector search answer",
+            mode="mix",
+            is_stream=False,
+            organization_id="org-123",
+            organization_name="Acme Health",
+            user_id="user-123",
+            user_name="alice",
+            user_email="alice@example.com",
+        )
+    )
+
+    assert len(inserted_docs) == 1
+    payload = inserted_docs[0]
+    assert payload["userId"] == "user-123"
+    assert payload["user_id"] == "user-123"
+    assert payload["userName"] == "alice"
+    assert payload["user_name"] == "alice"
+    assert payload["userEmail"] == "alice@example.com"
+    assert payload["user_email"] == "alice@example.com"
+    assert payload["requestDate"] == payload["request_date"]
+    assert payload["requestTimestamp"] == payload["request_timestamp"]
 
 def test_query_api_forwards_filter_and_fusion_options(monkeypatch):
     fake_rag = _FakeRAG()

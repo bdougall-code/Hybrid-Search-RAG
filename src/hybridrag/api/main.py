@@ -401,7 +401,9 @@ async def _write_query_audit_entry(
     is_stream: bool,
     organization_id: str | None,
     organization_name: str | None,
+    user_id: str | None,
     user_name: str | None,
+    user_email: str | None,
 ) -> None:
     settings = get_settings()
     if not settings.enable_query_audit_log:
@@ -419,13 +421,22 @@ async def _write_query_audit_entry(
             "event_type": "query_audit",
             "organization_id": organization_id,
             "organization_name": organization_name,
+            "userId": user_id,
+            "user_id": user_id,
+            "userName": user_name,
             "user_name": user_name,
+            "userEmail": user_email,
+            "user_email": user_email,
             "question": question,
             "answer": answer,
             "mode": mode,
             "stream": is_stream,
             "timestamp": now,
+            "requestTimestamp": now,
+            "request_timestamp": now,
             "date": now.date().isoformat(),
+            "requestDate": now.date().isoformat(),
+            "request_date": now.date().isoformat(),
             "time": now.time().isoformat(),
         }
         await database[collection_name].insert_one(payload)
@@ -577,7 +588,9 @@ def create_app() -> FastAPI:
             "X-Organization-Id",
             "X-Organisation-Name",
             "X-Organization-Name",
+            "X-User-Id",
             "X-User-Name",
+            "X-User-Email",
         ],
     )
 
@@ -975,6 +988,14 @@ def register_routes(app: FastAPI) -> None:
             str | None,
             Header(alias="X-User-Name"),
         ] = None,
+        x_user_id: Annotated[
+            str | None,
+            Header(alias="X-User-Id"),
+        ] = None,
+        x_user_email: Annotated[
+            str | None,
+            Header(alias="X-User-Email"),
+        ] = None,
     ) -> QueryResponse:
         """
         Query the RAG system.
@@ -994,7 +1015,9 @@ def register_routes(app: FastAPI) -> None:
         organization_name = _header_value_or_none(
             x_organisation_name
         ) or _header_value_or_none(x_organization_name)
+        user_id = _header_value_or_none(x_user_id)
         user_name = _header_value_or_none(x_user_name)
+        user_email = _header_value_or_none(x_user_email)
 
         if request.stream:
             raise HTTPException(
@@ -1023,7 +1046,9 @@ def register_routes(app: FastAPI) -> None:
                     is_stream=False,
                     organization_id=organization_id,
                     organization_name=organization_name,
+                    user_id=user_id,
                     user_name=user_name,
+                    user_email=user_email,
                 )
                 return QueryResponse(
                     answer=result["answer"],
@@ -1072,7 +1097,9 @@ def register_routes(app: FastAPI) -> None:
                     is_stream=False,
                     organization_id=organization_id,
                     organization_name=organization_name,
+                    user_id=user_id,
                     user_name=user_name,
+                    user_email=user_email,
                 )
                 return QueryResponse(
                     answer=answer,
@@ -1146,6 +1173,14 @@ def register_routes(app: FastAPI) -> None:
             str | None,
             Header(alias="X-User-Name"),
         ] = None,
+        x_user_id: Annotated[
+            str | None,
+            Header(alias="X-User-Id"),
+        ] = None,
+        x_user_email: Annotated[
+            str | None,
+            Header(alias="X-User-Email"),
+        ] = None,
     ) -> StreamingResponse:
         """Stream a query response as NDJSON with metadata first."""
         rag = get_rag()
@@ -1155,7 +1190,9 @@ def register_routes(app: FastAPI) -> None:
         organization_name = _header_value_or_none(
             x_organisation_name
         ) or _header_value_or_none(x_organization_name)
+        user_id = _header_value_or_none(x_user_id)
         user_name = _header_value_or_none(x_user_name)
+        user_email = _header_value_or_none(x_user_email)
 
         try:
             result = await rag.stream_query(
@@ -1230,7 +1267,9 @@ def register_routes(app: FastAPI) -> None:
                     is_stream=True,
                     organization_id=organization_id,
                     organization_name=organization_name,
+                    user_id=user_id,
                     user_name=user_name,
+                    user_email=user_email,
                 )
 
         return StreamingResponse(
