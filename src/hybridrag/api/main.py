@@ -17,6 +17,7 @@ import os
 import secrets
 import tempfile
 import time
+from datetime import UTC, datetime
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -40,7 +41,12 @@ except Exception:  # pragma: no cover - OpenAI is an optional dependency
     OpenAIRateLimitError = None
 
 from .. import __version__
-from ..core.mongodb_client import close_shared_client
+from ..config.settings import get_settings
+from ..core.mongodb_client import (
+    close_shared_client,
+    get_database_from_settings,
+    get_shared_client,
+)
 from ..core.rag import HybridRAG, create_hybridrag
 from ..engine.exceptions import (
     RetrievalCapabilityError,
@@ -372,6 +378,61 @@ def _get_rate_limit_window_seconds() -> int:
     return _get_env_int("HYBRIDRAG_RATE_LIMIT_WINDOW_SECONDS", 60)
 
 
+def _workspace_collection_name(workspace: str, collection: str) -> str:
+    workspace_name = workspace.strip()
+    collection_name = collection.strip()
+    if workspace_name:
+        return f"{workspace_name}_{collection_name}"
+    return collection_name
+
+
+def _header_value_or_none(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped if stripped else None
+
+
+async def _write_query_audit_entry(
+    *,
+    question: str,
+    answer: str,
+    mode: str,
+    is_stream: bool,
+    organization_id: str | None,
+    organization_name: str | None,
+    user_name: str | None,
+) -> None:
+    settings = get_settings()
+    if not settings.enable_query_audit_log:
+        return
+
+    try:
+        now = datetime.now(UTC)
+        client = get_shared_client(settings)
+        database = get_database_from_settings(client, settings)
+        collection_name = _workspace_collection_name(
+            settings.mongodb_workspace,
+            settings.query_audit_collection,
+        )
+        payload = {
+            "event_type": "query_audit",
+            "organization_id": organization_id,
+            "organization_name": organization_name,
+            "user_name": user_name,
+            "question": question,
+            "answer": answer,
+            "mode": mode,
+            "stream": is_stream,
+            "timestamp": now,
+            "date": now.date().isoformat(),
+            "time": now.time().isoformat(),
+        }
+        await database[collection_name].insert_one(payload)
+    except Exception as exc:
+        logger.warning("Query audit logging failed: %s", exc)
+
+
 async def guard_request(
     request: Request,
     x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
@@ -514,6 +575,9 @@ def create_app() -> FastAPI:
             "X-API-Key",
             "X-Organisation-Id",
             "X-Organization-Id",
+            "X-Organisation-Name",
+            "X-Organization-Name",
+            "X-User-Name",
         ],
     )
 
@@ -889,7 +953,29 @@ def register_routes(app: FastAPI) -> None:
         },
         tags=["query"],
     )
-    async def query(request: QueryRequest) -> QueryResponse:
+    async def query(
+        request: QueryRequest,
+        x_organisation_id: Annotated[
+            str | None,
+            Header(alias="X-Organisation-Id"),
+        ] = None,
+        x_organization_id: Annotated[
+            str | None,
+            Header(alias="X-Organization-Id"),
+        ] = None,
+        x_organisation_name: Annotated[
+            str | None,
+            Header(alias="X-Organisation-Name"),
+        ] = None,
+        x_organization_name: Annotated[
+            str | None,
+            Header(alias="X-Organization-Name"),
+        ] = None,
+        x_user_name: Annotated[
+            str | None,
+            Header(alias="X-User-Name"),
+        ] = None,
+    ) -> QueryResponse:
         """
         Query the RAG system.
 
@@ -902,6 +988,13 @@ def register_routes(app: FastAPI) -> None:
         - **bypass**: Skip retrieval, direct LLM
         """
         rag = get_rag()
+        organization_id = _header_value_or_none(x_organisation_id) or _header_value_or_none(
+            x_organization_id
+        )
+        organization_name = _header_value_or_none(
+            x_organisation_name
+        ) or _header_value_or_none(x_organization_name)
+        user_name = _header_value_or_none(x_user_name)
 
         if request.stream:
             raise HTTPException(
@@ -922,6 +1015,15 @@ def register_routes(app: FastAPI) -> None:
                     vector_search_mode=request.vector_search_mode,
                     rerank_strategy=request.rerank_strategy,
                     native_rerank_model=request.native_rerank_model,
+                )
+                await _write_query_audit_entry(
+                    question=request.query,
+                    answer=result["answer"],
+                    mode=request.mode,
+                    is_stream=False,
+                    organization_id=organization_id,
+                    organization_name=organization_name,
+                    user_name=user_name,
                 )
                 return QueryResponse(
                     answer=result["answer"],
@@ -963,6 +1065,15 @@ def register_routes(app: FastAPI) -> None:
                     raise ValueError(
                         "Non-streaming endpoint received a streaming response"
                     )
+                await _write_query_audit_entry(
+                    question=request.query,
+                    answer=answer,
+                    mode=request.mode,
+                    is_stream=False,
+                    organization_id=organization_id,
+                    organization_name=organization_name,
+                    user_name=user_name,
+                )
                 return QueryResponse(
                     answer=answer,
                     references=[],
@@ -1013,9 +1124,38 @@ def register_routes(app: FastAPI) -> None:
             503: {"model": ErrorResponse},
         },
     )
-    async def stream_query(request: QueryRequest) -> StreamingResponse:
+    async def stream_query(
+        request: QueryRequest,
+        x_organisation_id: Annotated[
+            str | None,
+            Header(alias="X-Organisation-Id"),
+        ] = None,
+        x_organization_id: Annotated[
+            str | None,
+            Header(alias="X-Organization-Id"),
+        ] = None,
+        x_organisation_name: Annotated[
+            str | None,
+            Header(alias="X-Organisation-Name"),
+        ] = None,
+        x_organization_name: Annotated[
+            str | None,
+            Header(alias="X-Organization-Name"),
+        ] = None,
+        x_user_name: Annotated[
+            str | None,
+            Header(alias="X-User-Name"),
+        ] = None,
+    ) -> StreamingResponse:
         """Stream a query response as NDJSON with metadata first."""
         rag = get_rag()
+        organization_id = _header_value_or_none(x_organisation_id) or _header_value_or_none(
+            x_organization_id
+        )
+        organization_name = _header_value_or_none(
+            x_organisation_name
+        ) or _header_value_or_none(x_organization_name)
+        user_name = _header_value_or_none(x_user_name)
 
         try:
             result = await rag.stream_query(
@@ -1073,13 +1213,25 @@ def register_routes(app: FastAPI) -> None:
                 envelope["references"] = result.get("references", [])
             yield json.dumps(bson_to_jsonable(envelope)) + "\n"
 
+            answer_chunks: list[str] = []
             try:
                 async for chunk in result["response_iterator"]:
                     if chunk:
+                        answer_chunks.append(str(chunk))
                         yield json.dumps({"answer": chunk}) + "\n"
             except Exception as e:
                 logger.error(f"Streaming response failure: {e}", exc_info=True)
                 yield json.dumps({"error": "Streaming response interrupted"}) + "\n"
+            finally:
+                await _write_query_audit_entry(
+                    question=request.query,
+                    answer="".join(answer_chunks),
+                    mode=request.mode,
+                    is_stream=True,
+                    organization_id=organization_id,
+                    organization_name=organization_name,
+                    user_name=user_name,
+                )
 
         return StreamingResponse(
             stream_generator(),
@@ -1197,6 +1349,13 @@ def register_routes(app: FastAPI) -> None:
             ) from None
 
         rag = get_rag()
+        organization_id = _header_value_or_none(x_organisation_id) or _header_value_or_none(
+            x_organization_id
+        )
+        organization_name = _header_value_or_none(
+            x_organisation_name
+        ) or _header_value_or_none(x_organization_name)
+        user_name = _header_value_or_none(x_user_name)
 
         try:
             await rag.delete_document(cleaned_doc_id)
@@ -1223,9 +1382,3 @@ def register_routes(app: FastAPI) -> None:
 
 # Create default app instance
 app = create_app()
-
-
-
-
-
-

@@ -27,6 +27,8 @@ services:
       - .env
     environment:
       - PYTHONPATH=/app/src
+      - ENABLE_QUERY_AUDIT_LOG=true
+      - QUERY_AUDIT_COLLECTION=query_audit_log
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s

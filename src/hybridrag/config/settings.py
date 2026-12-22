@@ -381,6 +381,15 @@ class Settings(BaseSettings):
         description="Langfuse host URL",
     )
 
+    # Query audit logging (optional)
+    enable_query_audit_log: bool = Field(
+        default=False,
+        description="Enable writing query audit records (question + answer and caller identity) to MongoDB.",
+    )
+    query_audit_collection: str = Field(
+        default="query_audit_log",
+        description="MongoDB collection name for query audit records. Workspace prefix is applied when configured.",
+    )
 
 @lru_cache
 def _get_settings_cached() -> Settings:

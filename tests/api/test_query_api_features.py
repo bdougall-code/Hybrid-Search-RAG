@@ -339,6 +339,91 @@ def test_query_stream_endpoint_returns_ndjson(monkeypatch):
     assert fake_rag.stream_calls[0]["include_references"]
 
 
+
+
+def test_query_api_writes_audit_entry_with_identity_headers(monkeypatch):
+    fake_rag = _FakeRAG()
+    captured_entries: list[dict] = []
+
+    async def _fake_create_hybridrag(auto_initialize: bool = True):
+        return fake_rag
+
+    async def _fake_write_query_audit_entry(**kwargs):
+        captured_entries.append(kwargs)
+
+    monkeypatch.setattr(api_main, "create_hybridrag", _fake_create_hybridrag)
+    monkeypatch.setattr(api_main, "_write_query_audit_entry", _fake_write_query_audit_entry)
+
+    with TestClient(api_main.create_app()) as client:
+        response = client.post(
+            "/v1/query",
+            headers={
+                "X-Organization-Id": "org-123",
+                "X-Organization-Name": "Acme Health",
+                "X-User-Name": "alice",
+            },
+            json={
+                "query": "What is vector search?",
+                "mode": "mix",
+                "top_k": 3,
+            },
+        )
+
+    assert response.status_code == 200
+    assert captured_entries == [
+        {
+            "question": "What is vector search?",
+            "answer": "MongoDB answer",
+            "mode": "mix",
+            "is_stream": False,
+            "organization_id": "org-123",
+            "organization_name": "Acme Health",
+            "user_name": "alice",
+        }
+    ]
+
+
+def test_stream_query_api_writes_audit_entry_with_identity_headers(monkeypatch):
+    fake_rag = _FakeRAG()
+    captured_entries: list[dict] = []
+
+    async def _fake_create_hybridrag(auto_initialize: bool = True):
+        return fake_rag
+
+    async def _fake_write_query_audit_entry(**kwargs):
+        captured_entries.append(kwargs)
+
+    monkeypatch.setattr(api_main, "create_hybridrag", _fake_create_hybridrag)
+    monkeypatch.setattr(api_main, "_write_query_audit_entry", _fake_write_query_audit_entry)
+
+    with TestClient(api_main.create_app()) as client:
+        response = client.post(
+            "/v1/query/stream",
+            headers={
+                "X-Organization-Id": "org-456",
+                "X-Organization-Name": "Beacon Clinic",
+                "X-User-Name": "bob",
+            },
+            json={
+                "query": "What does the stack support?",
+                "mode": "mix",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.text
+    assert captured_entries == [
+        {
+            "question": "What does the stack support?",
+            "answer": "MongoDB streamed answer",
+            "mode": "mix",
+            "is_stream": True,
+            "organization_id": "org-456",
+            "organization_name": "Beacon Clinic",
+            "user_name": "bob",
+        }
+    ]
+
 def test_query_api_forwards_filter_and_fusion_options(monkeypatch):
     fake_rag = _FakeRAG()
 
@@ -876,5 +961,3 @@ def test_delete_document_api_accepts_non_objectid_doc_ids(monkeypatch):
     assert response.status_code == 200
     assert response.json() == {"status": "deleted", "doc_id": "policy:123"}
     assert fake_rag.deleted_doc_ids == ["policy:123"]
-
-
